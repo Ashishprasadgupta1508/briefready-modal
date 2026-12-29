@@ -1,0 +1,7 @@
+briefready-lora/
+adapter.gguf
+llama.cpp/
+__pycache__/
+*.pyc
+.env
+.DS_Store
