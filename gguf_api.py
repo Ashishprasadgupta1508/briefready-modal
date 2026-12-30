@@ -1,6 +1,7 @@
 """BriefReady SLM GGUF API — deploy anywhere with Docker."""
 import json
 import os
+import re
 
 from fastapi import FastAPI, Request
 from huggingface_hub import hf_hub_download
@@ -21,8 +22,10 @@ model_path = hf_hub_download(
 llm = Llama(
     model_path=model_path,
     lora_path=os.environ.get("ADAPTER_PATH", "adapter.gguf"),
-    n_ctx=2048,
+    n_ctx=1024,
     n_threads=int(os.environ.get("THREADS", "4")),
+    n_batch=1024,
+    flash_attn=True,
     verbose=False,
 )
 
@@ -40,6 +43,11 @@ async def extract(request: Request):
     request_text = body.get("rawText") or body.get("request_text", "")
     project_type = body.get("projectType") or body.get("project_type", "website")
     checklist = body.get("checklist", [])
+    if not request_text.strip():
+        return {"items": [{
+            "category": item, "requirement": item, "status": "MISSING",
+            "quote": None, "reason": "Not mentioned in request",
+        } for item in checklist]}
     user = (
         f"Project type: {project_type}\n"
         f"Checklist: {json.dumps(checklist)}\n"
@@ -54,10 +62,15 @@ async def extract(request: Request):
         temperature=0,
     )
     raw = result["choices"][0]["message"]["content"]
+    print("RAW:", raw[:500], flush=True)
     try:
         parsed = json.loads(raw)
     except json.JSONDecodeError:
-        parsed = {"confirmed": [], "unclear": [], "missing": checklist}
+        start, end = raw.find("{"), raw.rfind("}")
+        try:
+            parsed = json.loads(raw[start:end + 1])
+        except Exception:
+            parsed = {"confirmed": [], "unclear": [], "missing": checklist}
     items, covered = [], set()
     for status, key in (("CONFIRMED", "confirmed"), ("UNCLEAR", "unclear")):
         for p in parsed.get(key, []):
@@ -65,6 +78,10 @@ async def extract(request: Request):
             if quote not in request_text:
                 continue
             covered.add(p.get("checklist_item", ""))
+            vague = ("modern", "premium", "asap", "jaldi", "quickly", "next month",
+                     "best quality", "simple", "accha", "jaldi chahiye")
+            if status == "CONFIRMED" and any(v in quote.lower() for v in vague):
+                status = "UNCLEAR"
             items.append({
                 "category": p.get("checklist_item", ""),
                 "requirement": p.get("point", ""),
@@ -72,6 +89,29 @@ async def extract(request: Request):
                 "quote": quote,
                 "reason": "Stated in request" if status == "CONFIRMED" else "Vague, needs clarification",
             })
+    # Safety net: model kabhi budget/pages miss kar deta hai, regex se pakdo
+    patterns = {
+        "budget": r"(?:₹|Rs\.?|INR)\s?[\d,]+(?:\.\d+)?\s?(?:lakh|lac|k|thousand)?|budget[^\d]{0,20}[\d,]+",
+        "number_of_pages": r"\d+\s?(?:pages?|screens?)",
+        "deadline": r"\d{1,2}\s?(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*|\d{1,2}/\d{1,2}(?:/\d{2,4})?",
+    }
+    for item in checklist:
+        key = item.lower()
+        if item in covered:
+            continue
+        for name, pat in patterns.items():
+            if name in key or key in name:
+                m = re.search(pat, request_text, re.IGNORECASE)
+                if m:
+                    covered.add(item)
+                    items.append({
+                        "category": item,
+                        "requirement": f"{name.replace('_', ' ').title()}: {m.group(0)}",
+                        "status": "CONFIRMED",
+                        "quote": m.group(0),
+                        "reason": "Stated in request",
+                    })
+                break
     for item in checklist:
         if item not in covered:
             items.append({
