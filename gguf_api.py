@@ -47,13 +47,16 @@ async def extract(request: Request):
     def normalize(item):
         s = item.lower()
         rules = [
-            ("platform", "platform"), ("feature", "features"), ("core user", "features"),
-            ("budget", "budget"), ("deadline", "deadline"), ("launch", "deadline"),
-            ("design", "design_style"), ("page", "number_of_pages"), ("screen", "number_of_pages"),
-            ("payment", "payment_gateway"), ("content", "content_owner"),
-            ("revision", "revisions"), ("audience", "target_users"), ("target", "target_users"),
+            ("revision", "revisions"), ("budget", "budget"), ("deadline", "deadline"),
+            ("content", "content_owner"), ("hosting", "hosting"), ("domain", "hosting"),
+            ("platform", "platform"), ("payment", "payment_gateway"),
+            ("page", "number_of_pages"), ("screen", "number_of_pages"),
+            ("design", "design_style"), ("launch", "deadline"),
+            ("audience", "target_users"), ("target", "target_users"),
             ("catalog", "product_catalog"), ("shipping", "shipping_rules"),
-            ("hosting", "hosting"), ("domain", "hosting"), ("maintenance", "hosting"),
+            ("maintenance", "hosting"), ("feature", "features"), ("core user", "features"),
+            ("goal", "primary_goal"), ("form", "features"), ("cms", "features"),
+            ("integration", "features"), ("seo", "features"),
         ]
         for kw, key in rules:
             if kw in s:
@@ -66,40 +69,72 @@ async def extract(request: Request):
             "category": item, "requirement": item, "status": "MISSING",
             "quote": None, "reason": "Not mentioned in request",
         } for item in raw_checklist]}
-    user = (
-        f"Project type: {project_type}\n"
-        f"Checklist: {json.dumps(checklist)}\n"
-        f"Client request: {request_text}"
-    )
-    result = llm.create_chat_completion(
-        messages=[
-            {"role": "system", "content": SYSTEM},
-            {"role": "user", "content": user},
-        ],
-        max_tokens=256,
-        temperature=0,
-    )
-    raw = result["choices"][0]["message"]["content"]
-    print("RAW:", raw[:500], flush=True)
-    try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError:
-        start, end = raw.find("{"), raw.rfind("}")
+    def run_model(text):
+        user = (
+            f"Project type: {project_type}\n"
+            f"Checklist: {json.dumps(checklist)}\n"
+            f"Client request: {text}"
+        )
+        result = llm.create_chat_completion(
+            messages=[
+                {"role": "system", "content": SYSTEM},
+                {"role": "user", "content": user},
+            ],
+            max_tokens=256,
+            temperature=0,
+        )
+        raw = result["choices"][0]["message"]["content"]
+        print("RAW:", raw[:500], flush=True)
         try:
-            parsed = json.loads(raw[start:end + 1])
-        except Exception:
-            parsed = {"confirmed": [], "unclear": [], "missing": checklist}
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            start, end = raw.find("{"), raw.rfind("}")
+            try:
+                return json.loads(raw[start:end + 1])
+            except Exception:
+                return {"confirmed": [], "unclear": []}
+    # Long request: tukdo me model chalao, beech ke features miss na hon
+    if len(request_text) > 700:
+        sentences = re.split(r"(?<=[.!?\n])\s+", request_text)
+        chunks, cur = [], ""
+        for s in sentences:
+            if len(cur) + len(s) > 650 and cur:
+                chunks.append(cur)
+                cur = s
+            else:
+                cur = f"{cur} {s}".strip()
+        if cur:
+            chunks.append(cur)
+    else:
+        chunks = [request_text]
+    parsed = {"confirmed": [], "unclear": []}
+    seen = set()
+    for chunk in chunks:
+        part = run_model(chunk)
+        for key in ("confirmed", "unclear"):
+            for p in part.get(key, []):
+                sig = (p.get("checklist_item", ""), p.get("quote", ""))
+                if sig not in seen:
+                    seen.add(sig)
+                    parsed[key].append(p)
     items, covered = [], set()
     for status, key in (("CONFIRMED", "confirmed"), ("UNCLEAR", "unclear")):
         for p in parsed.get(key, []):
             quote = p.get("quote", "")
             if quote not in request_text:
                 continue
-            covered.add(p.get("checklist_item", ""))
+            # Budget model se nahi, regex se lo (garbage/truncated quote bachta hai)
+            if p.get("checklist_item") == "budget":
+                continue
             vague = ("modern", "premium", "asap", "jaldi", "quickly", "next month",
                      "best quality", "simple", "accha", "jaldi chahiye")
             if status == "CONFIRMED" and any(v in quote.lower() for v in vague):
                 status = "UNCLEAR"
+            # Faltu UNCLEAR deadline (quote me date/vague word hi nahi) hatao
+            if (status == "UNCLEAR" and p.get("checklist_item") == "deadline"
+                    and not re.search(r"\d|asap|jaldi|quickly|next month|soon", quote, re.I)):
+                continue
+            covered.add(p.get("checklist_item", ""))
             items.append({
                 "category": p.get("checklist_item", ""),
                 "requirement": p.get("point", ""),
@@ -109,9 +144,14 @@ async def extract(request: Request):
             })
     # Safety net: model kabhi budget/pages miss kar deta hai, regex se pakdo
     patterns = {
-        "budget": r"(?:₹|Rs\.?|INR)\s?[\d,]+(?:\.\d+)?\s?(?:lakh|lac|k|thousand)?|budget[^\d]{0,20}[\d,]+",
-        "number_of_pages": r"\d+\s?(?:pages?|screens?)",
+        "budget": r"(?:₹|Rs\.?|INR|\$)\s?\d[\d,]*(?:\.\d+)?\s?(?:lakhs?|lacs?|k|thousand|crores?)?|budget[^\d]{0,25}\d[\d,]*(?:\.\d+)?\s?(?:lakhs?|lacs?|k|thousand)?",
+        "number_of_pages": r"\d+[-\s]?(?:pages?|screens?)",
         "deadline": r"\d{1,2}\s?(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*|\d{1,2}/\d{1,2}(?:/\d{2,4})?|(?:in|within|by)\s+\d+\s+(?:days?|weeks?|months?)|\d+\s+(?:days?|weeks?|months?)\s+(?:me|mein|tak|later)",
+        "content_owner": r"(?:logo|photos?|content|images?|text)[^.]{0,30}(?:hum denge|main dunga|we will provide|provided by|ready hai|ready hain)|(?:hum|main|we)\s+(?:logo|photos?|content)[^.]{0,20}(?:denge|dunga|provide)|we will provide[^.]{0,40}(?:logo|content|photos?|images?)",
+        "revisions": r"\d+\s+(?:rounds?\s+of\s+)?(?:design\s+)?revisions?",
+        "design_style": r"modern|clean|premium|minimal|professional|visually attractive|brand identity",
+        "hosting": r"SEO|hosting|domain|Google Analytics",
+        "primary_goal": r"(?:primary goal|goal is|main goal)[^.]{0,60}|generate leads|attract[^.]{0,40}clients",
     }
     for item in checklist:
         key = item.lower()
@@ -122,12 +162,13 @@ async def extract(request: Request):
                 m = re.search(pat, request_text, re.IGNORECASE)
                 if m:
                     covered.add(item)
+                    vague_item = name == "design_style"
                     items.append({
                         "category": item,
                         "requirement": f"{name.replace('_', ' ').title()}: {m.group(0)}",
-                        "status": "CONFIRMED",
+                        "status": "UNCLEAR" if vague_item else "CONFIRMED",
                         "quote": m.group(0),
-                        "reason": "Stated in request",
+                        "reason": "Vague, needs clarification" if vague_item else "Stated in request",
                     })
                 break
     for item in checklist:
